@@ -1,0 +1,36 @@
+Tahap 1
+Pindahkan data dengan kategori harus wajib memiliki BCKG dan Seizure lainnya 
+SEIZURE_LABELS = {
+    'seiz', 'fnsz', 'gnsz', 'spsz', 'cpsz', 'absz', 'tnsz', 'cnsz', 'tcsz',
+    'mysz', 'atsz', 'nesz'
+}
+Menjadi total 117 Sesi
+
+
+Tahap 2
+Pindahkan data dari 117 Sesi dengan syarat 
+1. memiliki lebih dari 90 file count yang terdiri dari montage berikut
+2. memiliki lebih dari 1 token (t) pada 1 sesi
+
+P4-O2
+P3-O1
+F4-C4
+FP1-F3
+T4-T6
+CZ-C4
+F8-T4
+C3-CZ
+FP2-F4
+C4-P4
+T6-O2
+T3-C3
+C3-P3
+F3-C3
+C4-T4
+T5-O1
+FP2-F8
+T3-T5
+F7-T3
+FP1-F7
+=====
+Dari hasil ini menjadi 35 Sesi dari 27 Patient
