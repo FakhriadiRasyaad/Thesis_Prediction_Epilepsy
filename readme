@@ -34,3 +34,35 @@ F7-T3
 FP1-F7
 =====
 Dari hasil ini menjadi 35 Sesi dari 27 Patient
+
+
+
+
+revisi
+
+hasil semua score ke 16 channel
+hasil 16 channel jika di uji statistic saja
+hasil 16 channel jika di uji band power saja
+hasil 16 channel jika di uji hjroth saja
+hasil 16 channel jika statistic + hjorth
+hasil 16 channel jika statisctic + band power
+hasil 16 channel jika hjroth +band power
+hasil 16 channel jika statistic + hjroth + band power
+mencoba hasil prediksi dengan data random
+
+
+
+
+yang ini hasilnya
+16 channel sekaligus dengan semua percobaan 
+pasient baru kalau di coba di model gimana (outputnya ada di folder figure hasilnya di terminal)
+
+
+yang kurang 
+channel ke 1  dengan 1 fitur 
+channel ke 1  dengan 2 fitur
+channel ke 1  dengan 3 fitur 
+sampai
+channel ke 16 dengan 1 fitur
+channel ke 16 dengan 2 fitur
+channel ke 16 dengan 3 fitur
