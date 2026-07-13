@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Per-Channel × Feature-Family Evaluation (single channel, no greedy)
+===================================================================
+Melengkapi 9Wrapper.py. Bedanya: di sini TIAP KANAL diuji SENDIRIAN
+(bukan greedy gabungan), untuk ke-7 kombinasi keluarga fitur.
+
+Notasi fitur:
+  A = statistic  (feat_mean, feat_std, feat_skew, feat_kurt, feat_energy)
+  B = hjorth     (hj_activity, hj_mobility, hj_complexity)
+  C = band power (bp_delta, bp_theta, bp_alpha, bp_beta, bp_gamma)
+
+Untuk channel ke-1..16, dievaluasi 7 kombinasi (urutan sesuai permintaan):
+  A | B | C | A+B | A+C | B+C | A+B+C
+→ total 16 x 7 = 112 baris.
+
+Metodologi skor SAMA seperti 9Wrapper.py (agar sebanding dgn Wrapper_Select_Lama):
+  Pipeline: SimpleImputer(median) -> StandardScaler -> LogisticRegression(balanced)
+  Evaluasi: GroupKFold(5), group = patient (anti-leakage), scoring = f1
+
+Input  (long format per-channel):
+  D:/TUEP_NEW/Features_StatCh/PotongEpilepsy/*.csv
+  D:/TUEP_NEW/Features_StatCh/PotongNonEpilepsy/*.csv
+
+Output (mirip folder Wrapper_Select_Lama):
+  D:/TUEP_NEW/PerChannel_FeatureEval/results_summary.csv   (urut channel→kombinasi)
+  D:/TUEP_NEW/PerChannel_FeatureEval/results_sorted.csv     (urut skor desc)
+  D:/TUEP_NEW/PerChannel_FeatureEval/best_config.json
+  D:/TUEP_NEW/PerChannel_FeatureEval/best_per_channel.csv
+"""
+
+from pathlib import Path
+import sys, json
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import GroupKFold, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+
+# ================== KONFIG ==================
+BASE   = Path(r"D:\TUEP_NEW")
+IN_EPI = BASE / "Features_StatCh" / "PotongEpilepsy"
+IN_NOE = BASE / "Features_StatCh" / "PotongNonEpilepsy"
+
+OUT_DIR = BASE / "PerChannel_FeatureEval"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Daftar 16 channel (channel ke-1..16). Prioritas:
+#   1) file top16_channels.txt bila ada
+#   2) bila tidak, ambil 16 channel pertama (urut) yang muncul di data
+TOP16_TXT = BASE / "ChannelSelection" / "top16_channels.txt"   # boleh tidak ada
+N_CHANNELS = 16
+
+N_SPLITS     = 5
+RANDOM_STATE = 42
+SCORING      = "f1"     # sama dgn 9Wrapper.py
+
+# Keluarga fitur — A / B / C
+FEAT_STATS  = ["feat_mean", "feat_std", "feat_skew", "feat_kurt", "feat_energy"]   # A
+FEAT_HJORTH = ["hj_activity", "hj_mobility", "hj_complexity"]                       # B
+FEAT_BAND   = ["bp_delta", "bp_theta", "bp_alpha", "bp_beta", "bp_gamma"]           # C
+
+# 7 kombinasi sesuai urutan permintaan: A, B, C, A+B, A+C, B+C, A+B+C
+FEATURE_FAMILIES = [
+    ("A",     "stats",            FEAT_STATS),
+    ("B",     "hjorth",           FEAT_HJORTH),
+    ("C",     "band",             FEAT_BAND),
+    ("A+B",   "stats+hjorth",     FEAT_STATS + FEAT_HJORTH),
+    ("A+C",   "stats+band",       FEAT_STATS + FEAT_BAND),
+    ("B+C",   "hjorth+band",      FEAT_HJORTH + FEAT_BAND),
+    ("A+B+C", "stats+hjorth+band", FEAT_STATS + FEAT_HJORTH + FEAT_BAND),
+]
+# ============================================
+
+
+def _load_folder(folder: Path) -> pd.DataFrame:
+    rows = []
+    for f in sorted(folder.glob("*.csv")):
+        try:
+            df = pd.read_csv(f)
+            if "patient" not in df.columns:
+                df["patient"] = f.stem.replace("_stat_ch", "")
+            df["__srcfile"] = f.name
+            rows.append(df)
+        except Exception as e:
+            print(f"[WARN] gagal baca {f}: {e}")
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+
+
+def _make_segment_key(df: pd.DataFrame) -> pd.Series:
+    if "seg_idx" in df.columns:
+        return df["seg_idx"].astype(str)
+    ts = df.get("t_start_sec", pd.Series([np.nan] * len(df))).round(3).astype(str)
+    te = df.get("t_end_sec",   pd.Series([np.nan] * len(df))).round(3).astype(str)
+    return ts + "|" + te
+
+
+def build_wide_matrix(df_all: pd.DataFrame, feature_list: list):
+    """Long (per-channel per-segmen) → wide per-segmen. Kolom: 'chan|feat'."""
+    need = set(["patient", "chan_name", "y"] + feature_list)
+    missing = [c for c in need if c not in df_all.columns]
+    if missing:
+        raise ValueError(f"Kolom hilang: {missing}")
+
+    df = df_all.copy()
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=["patient", "chan_name", "y"])
+    df["y"] = pd.to_numeric(df["y"], errors="coerce")
+    df = df.dropna(subset=["y"])
+    df["y"] = df["y"].astype(int)
+    df["seg_key"] = _make_segment_key(df)
+
+    use = ["patient", "seg_key", "chan_name", "y"] + feature_list
+    df = df[use]
+
+    y_map = df.groupby(["patient", "seg_key"])["y"].agg(
+        lambda s: int(s.mode().iloc[0]) if not s.mode().empty else int(s.iloc[0]))
+    pivot = df.pivot_table(index=["patient", "seg_key"], columns="chan_name",
+                           values=feature_list, aggfunc="mean")
+    pivot.columns = [f"{ch}|{feat}" for feat, ch in pivot.columns]
+
+    X = pivot.sort_index()
+    y = y_map.loc[X.index].values
+    groups = np.array([idx[0] for idx in X.index])   # patient sebagai group
+    return X, y, groups
+
+
+def make_pipe():
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler",  StandardScaler(with_mean=True)),
+        ("clf",     LogisticRegression(penalty="l2", solver="liblinear",
+                                       class_weight="balanced",
+                                       random_state=RANDOM_STATE, max_iter=2000)),
+    ])
+
+
+def pick_16_channels(df_all: pd.DataFrame) -> list:
+    """Tentukan daftar channel ke-1..16."""
+    if TOP16_TXT.exists():
+        chans = [l.strip() for l in open(TOP16_TXT, encoding="utf-8") if l.strip()]
+        if chans:
+            print(f"[INFO] Channel dari {TOP16_TXT} (n={len(chans)})")
+            return chans[:N_CHANNELS]
+    # fallback: 16 channel pertama (urut nama) yang ada di data
+    avail = sorted(df_all["chan_name"].dropna().unique().tolist())
+    print(f"[INFO] top16_channels.txt tidak ada → pakai {N_CHANNELS} channel pertama (urut nama).")
+    return avail[:N_CHANNELS]
+
+
+def main():
+    df_epi = _load_folder(IN_EPI)
+    df_noe = _load_folder(IN_NOE)
+    if df_epi.empty and df_noe.empty:
+        print("[ERROR] Tidak menemukan *_stat_ch.csv.", file=sys.stderr)
+        sys.exit(1)
+    df_all = pd.concat([df_epi, df_noe], ignore_index=True)
+
+    channels_16 = pick_16_channels(df_all)
+    print(f"[INFO] 16 channel yang diuji:")
+    for i, ch in enumerate(channels_16, 1):
+        print(f"   ch{i:02d}: {ch}")
+
+    gkf = GroupKFold(n_splits=N_SPLITS)
+    pipe = make_pipe()
+
+    results = []   # urutan natural: channel → kombinasi
+    # Build wide matrix sekali per family (efisien), lalu pilih blok per-channel
+    for short, fam, feat_list in FEATURE_FAMILIES:
+        try:
+            X, y, groups = build_wide_matrix(df_all, feat_list)
+        except Exception as e:
+            print(f"[SKIP] family {fam}: {e}")
+            continue
+        cols_by_chan = {ch: [c for c in X.columns if c.startswith(ch + "|")]
+                        for ch in channels_16}
+
+        for ch_no, ch in enumerate(channels_16, 1):
+            cols = cols_by_chan.get(ch, [])
+            if not cols:
+                print(f"   [WARN] ch{ch_no:02d} '{ch}' tidak ada di family {fam} → skip")
+                results.append(dict(channel_no=ch_no, channel=ch, feat_short=short,
+                                    feature_family=fam, n_features=0, score=np.nan))
+                continue
+            Xsub = X[cols].values
+            try:
+                cv = cross_val_score(pipe, Xsub, y, groups=groups, cv=gkf,
+                                     scoring=SCORING, n_jobs=None)
+                score = float(np.mean(cv))
+            except Exception as e:
+                print(f"   [ERR] ch{ch_no} {fam}: {e}")
+                score = np.nan
+            results.append(dict(channel_no=ch_no, channel=ch, feat_short=short,
+                                feature_family=fam, n_features=len(cols),
+                                score=round(score, 6)))
+        print(f"[DONE] family {short:5s} ({fam})")
+
+    if not results:
+        print("[WARN] Tidak ada hasil.")
+        return
+
+    df_res = pd.DataFrame(results)
+
+    # urutan natural: channel_no lalu urutan kombinasi (A,B,C,A+B,A+C,B+C,A+B+C)
+    fam_order = {s: i for i, (s, _, _) in enumerate(FEATURE_FAMILIES)}
+    df_res["__forder"] = df_res["feat_short"].map(fam_order)
+    df_nat = df_res.sort_values(["channel_no", "__forder"]).drop(columns="__forder")
+    df_nat = df_nat[["channel_no", "channel", "feat_short", "feature_family",
+                     "n_features", "score"]]
+    df_nat.to_csv(OUT_DIR / "results_summary.csv", index=False, encoding="utf-8")
+
+    # urut skor desc (mirip Wrapper_Select_Lama)
+    df_sorted = df_nat.sort_values("score", ascending=False).reset_index(drop=True)
+    df_sorted.to_csv(OUT_DIR / "results_sorted.csv", index=False, encoding="utf-8")
+
+    # best per channel
+    best_pc = (df_nat.dropna(subset=["score"])
+                     .sort_values("score", ascending=False)
+                     .groupby("channel_no", as_index=False).first()
+                     .sort_values("channel_no"))
+    best_pc.to_csv(OUT_DIR / "best_per_channel.csv", index=False, encoding="utf-8")
+
+    # best global
+    top = df_sorted.iloc[0]
+    best_cfg = dict(score=float(top["score"]), channel=top["channel"],
+                    channel_no=int(top["channel_no"]),
+                    feat_short=top["feat_short"], feature_family=top["feature_family"],
+                    scoring=SCORING, n_splits=N_SPLITS)
+    with open(OUT_DIR / "best_config.json", "w", encoding="utf-8") as f:
+        json.dump(best_cfg, f, indent=2)
+
+    print("\n=== RINGKASAN (urut skor) ===")
+    print(df_sorted.head(15).to_string(index=False))
+    print("\n=== BEST PER CHANNEL ===")
+    print(best_pc[["channel_no", "channel", "feat_short", "feature_family", "score"]].to_string(index=False))
+    print("\n=== BEST GLOBAL ===")
+    print(f"  ch{best_cfg['channel_no']:02d} {best_cfg['channel']} | "
+          f"{best_cfg['feat_short']} ({best_cfg['feature_family']}) | "
+          f"{SCORING}={best_cfg['score']:.4f}")
+    print(f"\n[SAVE] {OUT_DIR/'results_summary.csv'}  (112 baris: 16 ch x 7 kombinasi)")
+    print(f"[SAVE] {OUT_DIR/'results_sorted.csv'}")
+    print(f"[SAVE] {OUT_DIR/'best_per_channel.csv'}")
+    print(f"[SAVE] {OUT_DIR/'best_config.json'}")
+
+
+if __name__ == "__main__":
+    main()
