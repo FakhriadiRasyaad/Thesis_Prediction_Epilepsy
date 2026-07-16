@@ -3,166 +3,354 @@ from collections import Counter, defaultdict
 import pandas as pd
 import re
 
-# =========================
-# CONFIG
-# =========================
+# ==========================================================
+# CONFIGURATION
+# ==========================================================
 INPUT_DIR = Path(r"D:\TUSZ_OUTPUT\Pemisah_EDF")
-OUT_DIR = INPUT_DIR / "_montage_from_csv_stats"
+OUT_DIR = INPUT_DIR / "_channel_stats"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Mapping opsional T3/T4/T5/T6 -> T7/T8/P7/P8
-ELECTRODE_MAP = {"T3": "T7", "T4": "T8", "T5": "P7", "T6": "P8"}
+# Optional mapping old EEG names to 10-20 system
+ELECTRODE_MAP = {
+    "T3": "T7",
+    "T4": "T8",
+    "T5": "P7",
+    "T6": "P8"
+}
 
-def norm_electrode(x: str, use_1020_mapping=True) -> str:
+
+# ==========================================================
+# Normalize electrode name
+# Example:
+#   fp1 -> FP1
+#   t3  -> T3
+# ==========================================================
+def norm_electrode(x, use_1020_mapping=True):
+
     s = x.strip().upper()
     s = re.sub(r"[^A-Z0-9]", "", s)
+
     if use_1020_mapping and s in ELECTRODE_MAP:
         s = ELECTRODE_MAP[s]
+
     return s
 
-def normalize_pair(pair_name: str, use_1020_mapping=True) -> str:
+
+# ==========================================================
+# Split montage pair into two channels
+#
+# Example:
+#   FP1-F7
+#
+# becomes
+#
+#   FP1
+#   F7
+# ==========================================================
+def normalize_pair(pair_name, use_1020_mapping=True):
+
     s = pair_name.strip().upper().replace(" ", "")
+
     if "-" not in s:
         return s
+
     a, b = s.split("-", 1)
+
     a = norm_electrode(a, use_1020_mapping)
     b = norm_electrode(b, use_1020_mapping)
-    return f"{a}-{b}"
+
+    return a, b
+
 
 def safe_float(x):
+
     try:
         return float(x)
     except:
         return None
 
-def main(use_1020_mapping=False, count_only_label=None):
-    """
-    use_1020_mapping:
-      - False: biarkan T3/T4/T5/T6 apa adanya (sesuai filemu)
-      - True : normalisasi ke T7/T8/P7/P8
 
-    count_only_label:
-      - None : hitung semua label (bckg + gnsz + dll)
-      - "gnsz": hanya hitung segmen dengan label gnsz
-      - "bckg": hanya background, dst
-    """
+# ==========================================================
+# MAIN PROGRAM
+# ==========================================================
+def main(use_1020_mapping=False,
+         count_only_label=None):
+
     csv_files = sorted(INPUT_DIR.rglob("*.csv"))
-    if not csv_files:
-        raise FileNotFoundError(f"Tidak ada .csv ditemukan di: {INPUT_DIR}")
 
-    # --- METRIK ---
-    # 1) presence per file (montage ada / tidak) => max 35
-    presence_counter = Counter()
+    if len(csv_files) == 0:
+        raise FileNotFoundError("CSV files not found.")
 
-    # 2) total segmen (jumlah baris)
+    # ======================================================
+    # Counter declarations
+    # ======================================================
+
+    # Number of files containing a channel
+    file_counter = Counter()
+
+    # Total number of channel appearances
     segment_counter = Counter()
 
-    # 3) total durasi (sum end-start)
-    duration_sum = defaultdict(float)
+    # Total duration for every channel
+    duration_counter = defaultdict(float)
 
-    # opsional: durasi per label
+    # Duration grouped by label
     duration_by_label = defaultdict(lambda: defaultdict(float))
 
-    per_file_rows = []
     total_files = 0
+    per_file_rows = []
 
+    # ======================================================
+    # LOOP OVER EVERY CSV
+    # ======================================================
     for idx, csv_path in enumerate(csv_files, start=1):
-        try:
-            total_files += 1
-            pairs_in_this_file = set()
 
-            with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line_no, line in enumerate(f, start=1):
+        total_files += 1
+
+        # Channel set used only for this file
+        channels_this_file = set()
+
+        try:
+
+            with open(csv_path,
+                      "r",
+                      encoding="utf-8",
+                      errors="ignore") as f:
+
+                for line in f:
+
                     line = line.strip()
-                    if not line:
+
+                    if line == "":
                         continue
 
                     parts = [p.strip() for p in line.split(",")]
+
                     if len(parts) < 5:
-                        # skip baris rusak / header aneh
                         continue
 
-                    pair_raw, start_s, end_s, label, prob_s = parts[:5]
-                    label = label.strip().lower()
+                    pair_raw, start_s, end_s, label, prob = parts[:5]
 
-                    if count_only_label is not None and label != count_only_label.lower():
-                        continue
+                    label = label.lower()
 
-                    pair = normalize_pair(pair_raw, use_1020_mapping=use_1020_mapping)
+                    # Optional label filter
+                    if count_only_label is not None:
+                        if label != count_only_label.lower():
+                            continue
 
                     start = safe_float(start_s)
                     end = safe_float(end_s)
+
                     if start is None or end is None:
                         continue
 
-                    dur = max(0.0, end - start)
+                    duration = max(0.0, end - start)
 
-                    pairs_in_this_file.add(pair)
-                    segment_counter[pair] += 1
-                    duration_sum[pair] += dur
-                    duration_by_label[pair][label] += dur
+                    # ==========================================
+                    # CONVERT MONTAGE INTO CHANNELS
+                    #
+                    # Example
+                    #
+                    # FP1-F7
+                    #
+                    # becomes
+                    #
+                    # FP1
+                    # F7
+                    # ==========================================
+                    result = normalize_pair(
+                        pair_raw,
+                        use_1020_mapping
+                    )
 
-            # presence update
-            presence_counter.update(pairs_in_this_file)
+                    if isinstance(result, tuple):
+                        channels = list(result)
+                    else:
+                        channels = [result]
+
+                    # ==========================================
+                    # ************* MAIN COUNTING **************
+                    #
+                    # THIS IS THE MOST IMPORTANT PART
+                    #
+                    # Every individual EEG channel is counted.
+                    #
+                    # Example:
+                    #
+                    # FP1-F7
+                    #
+                    # ->
+                    #
+                    # FP1 += 1
+                    # F7  += 1
+                    #
+                    # Next montage:
+                    #
+                    # F7-T3
+                    #
+                    # ->
+                    #
+                    # F7 += 1
+                    # T3 += 1
+                    #
+                    # At the end we know
+                    # how many times each channel appears
+                    # across the whole dataset.
+                    # ==========================================
+                    for ch in channels:
+
+                        # remember channel exists in this file
+                        channels_this_file.add(ch)
+
+                        # total appearances
+                        segment_counter[ch] += 1
+
+                        # total duration
+                        duration_counter[ch] += duration
+
+                        # duration by label
+                        duration_by_label[ch][label] += duration
+
+            # ==========================================
+            # Count how many files contain this channel
+            #
+            # Example:
+            #
+            # File1 has FP1
+            # File2 has FP1
+            # File3 does not
+            #
+            # file_counter[FP1] = 2
+            # ==========================================
+            file_counter.update(channels_this_file)
 
             per_file_rows.append({
+
                 "index": idx,
-                "csv_path": str(csv_path),
-                "n_unique_pairs": len(pairs_in_this_file),
-                "pairs_unique": ", ".join(sorted(pairs_in_this_file)),
+
+                "csv": csv_path.name,
+
+                "unique_channels":
+                    len(channels_this_file),
+
+                "channels":
+                    ", ".join(
+                        sorted(channels_this_file)
+                    )
             })
 
-            print(f"[{idx}/{len(csv_files)}] OK {csv_path.name} | unique_pairs={len(pairs_in_this_file)}")
+            print(
+                f"[{idx}/{len(csv_files)}] "
+                f"{csv_path.name} "
+                f"({len(channels_this_file)} channels)"
+            )
 
         except Exception as e:
-            print(f"[{idx}/{len(csv_files)}] FAIL {csv_path} -> {e}")
-            per_file_rows.append({"index": idx, "csv_path": str(csv_path), "error": str(e)})
 
-    # =========================
-    # OUTPUT TABLES
-    # =========================
-    all_pairs = sorted(set(presence_counter.keys()) | set(segment_counter.keys()) | set(duration_sum.keys()))
+            print(csv_path, e)
+
+    # ======================================================
+    # BUILD SUMMARY TABLE
+    # ======================================================
+    all_channels = sorted(file_counter.keys())
 
     rows = []
-    for p in all_pairs:
-        rows.append({
-            "montage_pair": p,
-            "file_count": presence_counter.get(p, 0),              # max 35
-            "pct_files": round(presence_counter.get(p, 0) / total_files * 100, 2) if total_files else 0.0,
-            "segment_count": segment_counter.get(p, 0),
-            "total_duration_sec": round(duration_sum.get(p, 0.0), 4),
-        })
 
-    summary_df = pd.DataFrame(rows).sort_values(
-        by=["file_count", "segment_count", "total_duration_sec"],
-        ascending=[False, False, False]
+    for ch in all_channels:
+
+        row = {
+
+            "channel": ch,
+
+            "file_count":
+                file_counter[ch],
+
+            "pct_files":
+                round(
+                    file_counter[ch] /
+                    total_files * 100,
+                    2
+                ),
+
+            "segment_count":
+                segment_counter[ch],
+
+            "total_duration_sec":
+                round(duration_counter[ch], 2)
+
+        }
+
+        labels = duration_by_label[ch]
+
+        for lab in sorted(labels.keys()):
+
+            row[f"dur_{lab}_sec"] = round(
+                labels[lab],
+                2
+            )
+
+        rows.append(row)
+
+    summary = pd.DataFrame(rows)
+
+    summary = summary.sort_values(
+
+        by=[
+            "file_count",
+            "segment_count",
+            "total_duration_sec"
+        ],
+
+        ascending=False
+
     )
 
-    # durasi per label jadi kolom tambahan
-    # contoh kolom: dur_gnsz, dur_bckg, dll
-    label_set = set()
-    for p in duration_by_label:
-        label_set |= set(duration_by_label[p].keys())
-    for lab in sorted(label_set):
-        summary_df[f"dur_{lab}_sec"] = summary_df["montage_pair"].apply(
-            lambda x: round(duration_by_label[x].get(lab, 0.0), 4)
-        )
+    # ======================================================
+    # SAVE CSV
+    # ======================================================
+    summary.to_csv(
 
-    out_summary = OUT_DIR / "montage_summary.csv"
-    out_perfile = OUT_DIR / "per_file_pairs.csv"
+        OUT_DIR / "channel_summary.csv",
 
-    summary_df.to_csv(out_summary, index=False, encoding="utf-8-sig")
-    pd.DataFrame(per_file_rows).to_csv(out_perfile, index=False, encoding="utf-8-sig")
+        index=False,
 
-    print("\n=== TOP 30 (by file_count -> segment_count -> duration) ===")
-    print(summary_df.head(30).to_string(index=False))
+        encoding="utf-8-sig"
 
-    print(f"\nSaved:\n- {out_summary}\n- {out_perfile}")
-    print(f"Total CSV files diproses: {total_files}")
-    if count_only_label:
-        print(f"Filter label aktif: {count_only_label}")
+    )
 
+    pd.DataFrame(per_file_rows).to_csv(
+
+        OUT_DIR / "per_file_channels.csv",
+
+        index=False,
+
+        encoding="utf-8-sig"
+
+    )
+
+    # ======================================================
+    # SHOW RESULT
+    # ======================================================
+    print("\n==============================")
+    print("TOP EEG CHANNELS")
+    print("==============================")
+
+    print(summary.head(100).to_string(index=False))
+
+    print("\nSaved to")
+
+    print(OUT_DIR)
+
+
+# ==========================================================
+# RUN PROGRAM
+# ==========================================================
 if __name__ == "__main__":
-    # sesuai contoh datamu: biarkan T3/T4/T5/T6, jadi False
-    # kalau kamu mau mapping ke T7/T8/P7/P8: ubah ke True
-    main(use_1020_mapping=False, count_only_label=None)
+
+    main(
+
+        use_1020_mapping=False,
+
+        count_only_label=None
+
+    )
